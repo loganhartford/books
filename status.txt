@@ -1,0 +1,9 @@
+Where we left off:
+- Tested, works but heading finding it wrong
+
+
+Next steps:
+- Import into apple notes and see if the formatting needs to be tweaked
+- Verify it actually got the highlights right
+- Make it find the chapter titles correctly
+    - It might be because these first two images are from the introduction

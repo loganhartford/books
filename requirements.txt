@@ -3,3 +3,5 @@ ebooklib
 beautifulsoup4
 rapidfuzz
 Pillow
+pillow-heif
+python-dotenv

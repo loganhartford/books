@@ -15,6 +15,10 @@ Usage:
 
 import anthropic
 import argparse
+from dotenv import load_dotenv
+import pillow_heif
+pillow_heif.register_heif_opener()  # enables Pillow to open .heic files
+load_dotenv()  # loads ANTHROPIC_API_KEY from .env if present, falls back to env var
 import base64
 import json
 import re
@@ -158,19 +162,48 @@ def _normalize(text: str) -> str:
 
 # ── Image → highlights via Claude ────────────────────────────────────────────
 
+MAX_IMAGE_PX = 1568   # matches Claude's internal rescale limit — no benefit sending more
+
 def image_to_base64(path: Path) -> tuple[str, str]:
-    """Returns (base64_data, media_type)."""
-    suffix = path.suffix.lower()
-    media_types = {
-        ".jpg":  "image/jpeg",
-        ".jpeg": "image/jpeg",
-        ".png":  "image/png",
-        ".webp": "image/webp",
-        ".heic": "image/jpeg",   # Claude accepts HEIC as JPEG in practice
-    }
-    with open(path, "rb") as f:
-        data = base64.standard_b64encode(f.read()).decode("utf-8")
-    return data, media_types.get(suffix, "image/jpeg")
+    """
+    Opens the image, downscales it so the longest side <= MAX_IMAGE_PX
+    (no-op if already smaller), then returns (base64_data, media_type).
+    HEIC files are converted to JPEG via Pillow.
+    """
+    from PIL import Image
+    import io
+
+    img = Image.open(path)
+
+    # Convert HEIC / non-RGB modes to JPEG-friendly RGB
+    if img.mode not in ("RGB", "L"):
+        img = img.convert("RGB")
+
+    # Auto-rotate based on EXIF orientation (common with phone photos)
+    try:
+        from PIL.ExifTags import TAGS
+        exif = img._getexif()
+        if exif:
+            for tag, val in exif.items():
+                if TAGS.get(tag) == "Orientation":
+                    rotations = {3: 180, 6: 270, 8: 90}
+                    if val in rotations:
+                        img = img.rotate(rotations[val], expand=True)
+                    break
+    except Exception:
+        pass  # EXIF not available — not a problem
+
+    # Downscale if needed
+    w, h = img.size
+    longest = max(w, h)
+    if longest > MAX_IMAGE_PX:
+        scale = MAX_IMAGE_PX / longest
+        img = img.resize((int(w * scale), int(h * scale)), Image.LANCZOS)
+
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=85)
+    data = base64.standard_b64encode(buf.getvalue()).decode("utf-8")
+    return data, "image/jpeg"
 
 
 TRANSCRIBE_PROMPT = """You are a precise transcription assistant.
