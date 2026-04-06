@@ -1,0 +1,410 @@
+#!/usr/bin/env python3
+"""
+digitize_highlights.py
+
+Given a folder containing:
+  - One EPUB file
+  - One or more page photos (jpg/jpeg/png/heic), ordered by filename
+
+Produces a Markdown file with all highlights grouped by chapter,
+ready to import into Apple Notes on macOS Sequoia+.
+
+Usage:
+    python digitize_highlights.py <folder_path> [--output <output.md>]
+"""
+
+import anthropic
+import argparse
+import base64
+import json
+import re
+import sys
+from pathlib import Path
+
+import ebooklib
+from ebooklib import epub
+from bs4 import BeautifulSoup
+from rapidfuzz import fuzz
+
+
+# ── Constants ────────────────────────────────────────────────────────────────
+
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".heic", ".webp"}
+EPUB_EXTENSIONS  = {".epub"}
+
+# A fuzzy match score (0-100) above which we consider a quote found in the epub.
+FUZZY_THRESHOLD = 72
+
+# How many characters of epub text to use as a search window around a candidate.
+SEARCH_WINDOW = 400
+
+# Minimum characters for a highlight to be considered valid (filters out noise).
+MIN_HIGHLIGHT_LEN = 15
+
+
+# ── EPUB helpers ─────────────────────────────────────────────────────────────
+
+def extract_epub_chapters(epub_path: Path) -> list[dict]:
+    """
+    Returns a list of chapters in reading order:
+      [{"title": str, "text": str, "id": str}, ...]
+    """
+    book = epub.read_epub(str(epub_path), options={"ignore_ncx": False})
+
+    # Build an ordered spine of document items
+    spine_ids = [item_id for item_id, _ in book.spine]
+    spine_items = []
+    for sid in spine_ids:
+        item = book.get_item_with_id(sid)
+        if item and item.get_type() == ebooklib.ITEM_DOCUMENT:
+            spine_items.append(item)
+
+    # Build title map from TOC (best-effort)
+    toc_map = {}  # file_name -> chapter title
+    def walk_toc(toc_nodes):
+        for node in toc_nodes:
+            if isinstance(node, epub.Link):
+                # href may contain '#', strip the anchor
+                href = node.href.split("#")[0]
+                toc_map[href] = node.title
+            elif isinstance(node, tuple):
+                section, children = node
+                href = section.href.split("#")[0]
+                toc_map[href] = section.title
+                walk_toc(children)
+    walk_toc(book.toc)
+
+    chapters = []
+    for item in spine_items:
+        soup = BeautifulSoup(item.get_content(), "html.parser")
+        text = soup.get_text(separator=" ", strip=True)
+        if len(text) < 50:          # skip near-empty spine items (cover, etc.)
+            continue
+
+        file_name = item.file_name.split("/")[-1]   # normalize path
+        title = (
+            toc_map.get(item.file_name)
+            or toc_map.get(file_name)
+            or _infer_title_from_html(soup)
+            or f"Section {len(chapters) + 1}"
+        )
+
+        chapters.append({
+            "title": title,
+            "text":  text,
+            "id":    item.file_name,
+        })
+
+    return chapters
+
+
+def _infer_title_from_html(soup: BeautifulSoup) -> str | None:
+    """Try to pull a heading from the HTML as a fallback chapter title."""
+    for tag in ("h1", "h2", "h3"):
+        el = soup.find(tag)
+        if el and el.get_text(strip=True):
+            return el.get_text(strip=True)
+    return None
+
+
+def build_epub_index(chapters: list[dict]) -> list[dict]:
+    """
+    Returns a flat list of {chapter_index, chapter_title, text_offset, snippet}
+    so we can binary-search for where a quote lands.
+    (We store the full chapter text on each chapter dict and search linearly —
+    good enough for book-sized texts.)
+    """
+    return chapters  # chapters already contain everything we need
+
+
+def find_quote_in_epub(quote: str, chapters: list[dict]) -> dict | None:
+    """
+    Fuzzy-search for `quote` across all chapters.
+    Returns {"chapter_index": int, "chapter_title": str, "position": int}
+    or None if not found above threshold.
+    """
+    best = {"score": 0, "chapter_index": -1, "chapter_title": "", "position": -1}
+    q = _normalize(quote)
+
+    for ci, ch in enumerate(chapters):
+        text = _normalize(ch["text"])
+        # Slide a window across the chapter text
+        win = len(q) + 60          # a little slack for OCR drift
+        step = max(1, len(q) // 3)
+        for start in range(0, max(1, len(text) - win + 1), step):
+            window = text[start : start + win]
+            score = fuzz.partial_ratio(q, window)
+            if score > best["score"]:
+                best = {
+                    "score":         score,
+                    "chapter_index": ci,
+                    "chapter_title": ch["title"],
+                    "position":      start,
+                }
+                if score == 100:
+                    break
+        if best["score"] == 100:
+            break
+
+    if best["score"] >= FUZZY_THRESHOLD:
+        return best
+    return None
+
+
+def _normalize(text: str) -> str:
+    """Collapse whitespace and lowercase for more robust matching."""
+    return re.sub(r"\s+", " ", text).lower().strip()
+
+
+# ── Image → highlights via Claude ────────────────────────────────────────────
+
+def image_to_base64(path: Path) -> tuple[str, str]:
+    """Returns (base64_data, media_type)."""
+    suffix = path.suffix.lower()
+    media_types = {
+        ".jpg":  "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".png":  "image/png",
+        ".webp": "image/webp",
+        ".heic": "image/jpeg",   # Claude accepts HEIC as JPEG in practice
+    }
+    with open(path, "rb") as f:
+        data = base64.standard_b64encode(f.read()).decode("utf-8")
+    return data, media_types.get(suffix, "image/jpeg")
+
+
+TRANSCRIBE_PROMPT = """You are a precise transcription assistant.
+
+This is a photo of a book page. Your job is to extract ONLY the text that has been physically highlighted with a highlighter (yellow, pink, blue, or any color).
+
+Rules:
+- Ignore all non-highlighted text.
+- If there are multiple separate highlighted sections on the page, return each as a separate item.
+- Transcribe the highlighted text exactly as written, including punctuation.
+- If a highlight clearly starts or ends mid-sentence (suggesting it continues on another page), note this with a JSON flag.
+- Do NOT add commentary, summaries, or any extra text.
+
+Return ONLY a JSON array like this (no markdown, no extra text):
+[
+  {
+    "text": "the exact highlighted text here",
+    "truncated_start": false,
+    "truncated_end": false
+  }
+]
+
+If there are no highlights on this page, return an empty array: []
+"""
+
+
+def transcribe_image(client: anthropic.Anthropic, image_path: Path) -> list[dict]:
+    """
+    Calls Claude vision and returns a list of highlight dicts:
+      [{"text": str, "truncated_start": bool, "truncated_end": bool}, ...]
+    """
+    b64, media_type = image_to_base64(image_path)
+
+    response = client.messages.create(
+        model="claude-sonnet-4-20250514",
+        max_tokens=1000,
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type":  "image",
+                        "source": {
+                            "type":       "base64",
+                            "media_type": media_type,
+                            "data":       b64,
+                        },
+                    },
+                    {"type": "text", "text": TRANSCRIBE_PROMPT},
+                ],
+            }
+        ],
+    )
+
+    raw = response.content[0].text.strip()
+    try:
+        highlights = json.loads(raw)
+    except json.JSONDecodeError:
+        # Sometimes the model wraps in ```json ... ``` despite instructions
+        match = re.search(r"\[.*\]", raw, re.DOTALL)
+        if match:
+            highlights = json.loads(match.group())
+        else:
+            print(f"  ⚠️  Could not parse response for {image_path.name}, skipping.")
+            highlights = []
+
+    # Filter out noise
+    return [
+        h for h in highlights
+        if isinstance(h.get("text"), str) and len(h["text"]) >= MIN_HIGHLIGHT_LEN
+    ]
+
+
+# ── Stitch split highlights ───────────────────────────────────────────────────
+
+def stitch_highlights(all_highlights: list[dict]) -> list[dict]:
+    """
+    Walk through highlights in order. If highlight[i] has truncated_end=True
+    and highlight[i+1] has truncated_start=True, merge their texts.
+    """
+    if not all_highlights:
+        return []
+
+    stitched = []
+    i = 0
+    while i < len(all_highlights):
+        h = all_highlights[i]
+        if h.get("truncated_end") and i + 1 < len(all_highlights):
+            nxt = all_highlights[i + 1]
+            if nxt.get("truncated_start"):
+                merged = {
+                    "text":            h["text"].rstrip() + " " + nxt["text"].lstrip(),
+                    "truncated_start": h.get("truncated_start", False),
+                    "truncated_end":   nxt.get("truncated_end", False),
+                }
+                stitched.append(merged)
+                i += 2
+                continue
+        stitched.append(h)
+        i += 1
+    return stitched
+
+
+# ── Markdown output ───────────────────────────────────────────────────────────
+
+def build_markdown(book_title: str, placed: list[dict], unplaced: list[dict]) -> str:
+    lines = [f"# {book_title}", ""]
+
+    # Group placed highlights by chapter, preserving order
+    seen_chapters = []
+    chapters_map  = {}
+    for item in placed:
+        ct = item["chapter_title"]
+        if ct not in chapters_map:
+            chapters_map[ct] = []
+            seen_chapters.append(ct)
+        chapters_map[ct].append(item["text"])
+
+    for chapter_title in seen_chapters:
+        lines.append(f"## {chapter_title}")
+        lines.append("")
+        for text in chapters_map[chapter_title]:
+            # Blockquote; handle multi-line highlights
+            for line in text.splitlines():
+                lines.append(f"> {line}")
+            lines.append("")
+
+    if unplaced:
+        lines.append("## Unmatched Highlights")
+        lines.append("")
+        lines.append("*These highlights could not be located in the EPUB.*")
+        lines.append("")
+        for item in unplaced:
+            lines.append(f"> {item['text']}")
+            lines.append("")
+
+    return "\n".join(lines)
+
+
+# ── Main ──────────────────────────────────────────────────────────────────────
+
+def main():
+    parser = argparse.ArgumentParser(description="Digitize book highlights to Markdown.")
+    parser.add_argument("folder", help="Path to folder containing images and one EPUB.")
+    parser.add_argument("--output", "-o", help="Output markdown file path.", default=None)
+    args = parser.parse_args()
+
+    folder = Path(args.folder).expanduser().resolve()
+    if not folder.is_dir():
+        print(f"Error: {folder} is not a directory.")
+        sys.exit(1)
+
+    # Discover files
+    images = sorted(
+        p for p in folder.iterdir() if p.suffix.lower() in IMAGE_EXTENSIONS
+    )
+    epubs = [p for p in folder.iterdir() if p.suffix.lower() in EPUB_EXTENSIONS]
+
+    if not images:
+        print("Error: No image files found in folder.")
+        sys.exit(1)
+    if len(epubs) != 1:
+        print(f"Error: Expected exactly one EPUB in folder, found {len(epubs)}.")
+        sys.exit(1)
+
+    epub_path = epubs[0]
+    print(f"📚 EPUB:   {epub_path.name}")
+    print(f"🖼️  Images: {len(images)} found")
+
+    # Parse EPUB
+    print("\nParsing EPUB...")
+    chapters = extract_epub_chapters(epub_path)
+    print(f"  → {len(chapters)} chapters found")
+    book_title = epub_path.stem.replace("_", " ").replace("-", " ").title()
+
+    # Try to get real title from epub metadata
+    try:
+        book = epub.read_epub(str(epub_path))
+        meta_title = book.get_metadata("DC", "title")
+        if meta_title:
+            book_title = meta_title[0][0]
+    except Exception:
+        pass
+
+    # Transcribe images
+    client = anthropic.Anthropic()  # reads ANTHROPIC_API_KEY from env
+    all_highlights = []
+
+    print("\nTranscribing images...")
+    for img_path in images:
+        print(f"  → {img_path.name}")
+        highlights = transcribe_image(client, img_path)
+        print(f"     {len(highlights)} highlight(s) found")
+        all_highlights.extend(highlights)
+
+    print(f"\n  Total highlights extracted: {len(all_highlights)}")
+
+    # Stitch split highlights across page turns
+    all_highlights = stitch_highlights(all_highlights)
+    print(f"  After stitching: {len(all_highlights)}")
+
+    # Match highlights to chapters
+    print("\nMatching highlights to EPUB chapters...")
+    placed  = []   # [{"text", "chapter_index", "chapter_title", "position"}]
+    unplaced = []
+
+    for h in all_highlights:
+        result = find_quote_in_epub(h["text"], chapters)
+        if result:
+            placed.append({
+                "text":          h["text"],
+                "chapter_index": result["chapter_index"],
+                "chapter_title": result["chapter_title"],
+                "position":      result["position"],
+            })
+        else:
+            unplaced.append(h)
+
+    # Sort placed highlights by chapter then position within chapter
+    placed.sort(key=lambda x: (x["chapter_index"], x["position"]))
+
+    print(f"  Matched:   {len(placed)}")
+    print(f"  Unmatched: {len(unplaced)}")
+
+    # Build markdown
+    md = build_markdown(book_title, placed, unplaced)
+
+    # Write output
+    out_path = Path(args.output) if args.output else folder / f"{epub_path.stem}_highlights.md"
+    out_path.write_text(md, encoding="utf-8")
+    print(f"\n✅ Done! Output written to:\n   {out_path}")
+    print("\nTo import into Apple Notes:")
+    print("  File → Import to Notes... and select the .md file.")
+
+
+if __name__ == "__main__":
+    main()
