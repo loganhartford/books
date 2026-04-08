@@ -2,6 +2,8 @@
 
 Converts photos of highlighted book pages into a clean Markdown note, organized by chapter — ready to import into Apple Notes.
 
+NOTE: This app requires a .env file with your Anthropic API key. Do not commit this file.
+
 ## Setup
 
 ### 1. Prerequisites

@@ -208,11 +208,11 @@ def image_to_base64(path: Path) -> tuple[str, str]:
 
 TRANSCRIBE_PROMPT = """You are a precise transcription assistant.
 
-This is a photo of a book page. Your job is to extract ONLY the text that has been physically highlighted with a highlighter (yellow, pink, blue, or any color).
+This is a photo of a book page. Your job is to extract ONLY the text that has been physically highlighted with a YELLOW highlighter.
 
 Rules:
-- Ignore all non-highlighted text.
-- If there are multiple separate highlighted sections on the page, return each as a separate item.
+- Ignore all non-highlighted text. Ignore any pink, blue, or other color marks.
+- If there are multiple separate yellow-highlighted sections on the page, return each as a separate item.
 - Transcribe the highlighted text exactly as written, including punctuation.
 - If a highlight clearly starts or ends mid-sentence (suggesting it continues on another page), note this with a JSON flag.
 - Do NOT add commentary, summaries, or any extra text.
@@ -226,7 +226,7 @@ Return ONLY a JSON array like this (no markdown, no extra text):
   }
 ]
 
-If there are no highlights on this page, return an empty array: []
+If there are no yellow highlights on this page, return an empty array: []
 """
 
 
@@ -237,26 +237,38 @@ def transcribe_image(client: anthropic.Anthropic, image_path: Path) -> list[dict
     """
     b64, media_type = image_to_base64(image_path)
 
-    response = client.messages.create(
-        model="claude-sonnet-4-20250514",
-        max_tokens=1000,
-        messages=[
-            {
-                "role": "user",
-                "content": [
-                    {
-                        "type":  "image",
-                        "source": {
-                            "type":       "base64",
-                            "media_type": media_type,
-                            "data":       b64,
-                        },
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type":  "image",
+                    "source": {
+                        "type":       "base64",
+                        "media_type": media_type,
+                        "data":       b64,
                     },
-                    {"type": "text", "text": TRANSCRIBE_PROMPT},
-                ],
-            }
-        ],
-    )
+                },
+                {"type": "text", "text": TRANSCRIBE_PROMPT},
+            ],
+        }
+    ]
+
+    try:
+        response = client.messages.create(
+            model="claude-sonnet-4-20250514",
+            max_tokens=1000,
+            messages=messages,
+        )
+    except anthropic.BadRequestError as e:
+        if "content filtering" in str(e).lower() or "400" in str(e):
+            print(f"  ⚠️  {image_path.name} was blocked by content filter — skipping.")
+        else:
+            print(f"  ⚠️  Bad request for {image_path.name}: {e} — skipping.")
+        return []
+    except anthropic.APIError as e:
+        print(f"  ⚠️  API error for {image_path.name}: {e} — skipping.")
+        return []
 
     raw = response.content[0].text.strip()
     try:
@@ -309,8 +321,23 @@ def stitch_highlights(all_highlights: list[dict]) -> list[dict]:
 
 # ── Markdown output ───────────────────────────────────────────────────────────
 
-def build_markdown(book_title: str, placed: list[dict], unplaced: list[dict]) -> str:
-    lines = [f"# {book_title}", ""]
+def _indent_paragraphs(text: str) -> str:
+    """Add a non-breaking space indent to the first line of each paragraph."""
+    lines = text.splitlines()
+    out = []
+    for i, line in enumerate(lines):
+        if line.strip() and (i == 0 or not lines[i - 1].strip()):
+            out.append("\u00a0\u00a0\u00a0\u00a0" + line)
+        else:
+            out.append(line)
+    return "\n".join(out)
+
+
+def build_markdown(book_title: str, book_author: str | None, placed: list[dict], unplaced: list[dict]) -> str:
+    lines = [f"# {book_title}"]
+    if book_author:
+        lines.append(f"*{book_author}*")
+    lines.append("")
 
     # Group placed highlights by chapter, preserving order
     seen_chapters = []
@@ -326,8 +353,7 @@ def build_markdown(book_title: str, placed: list[dict], unplaced: list[dict]) ->
         lines.append(f"## {chapter_title}")
         lines.append("")
         for text in chapters_map[chapter_title]:
-            # Blockquote; handle multi-line highlights
-            for line in text.splitlines():
+            for line in _indent_paragraphs(text).splitlines():
                 lines.append(f"> {line}")
             lines.append("")
 
@@ -337,7 +363,8 @@ def build_markdown(book_title: str, placed: list[dict], unplaced: list[dict]) ->
         lines.append("*These highlights could not be located in the EPUB.*")
         lines.append("")
         for item in unplaced:
-            lines.append(f"> {item['text']}")
+            for line in _indent_paragraphs(item["text"]).splitlines():
+                lines.append(f"> {line}")
             lines.append("")
 
     return "\n".join(lines)
@@ -379,12 +406,16 @@ def main():
     print(f"  → {len(chapters)} chapters found")
     book_title = epub_path.stem.replace("_", " ").replace("-", " ").title()
 
-    # Try to get real title from epub metadata
+    # Try to get real title and author from epub metadata
+    book_author = None
     try:
         book = epub.read_epub(str(epub_path))
         meta_title = book.get_metadata("DC", "title")
         if meta_title:
             book_title = meta_title[0][0]
+        meta_author = book.get_metadata("DC", "creator")
+        if meta_author:
+            book_author = meta_author[0][0]
     except Exception:
         pass
 
@@ -429,7 +460,7 @@ def main():
     print(f"  Unmatched: {len(unplaced)}")
 
     # Build markdown
-    md = build_markdown(book_title, placed, unplaced)
+    md = build_markdown(book_title, book_author, placed, unplaced)
 
     # Write output
     out_path = Path(args.output) if args.output else folder / f"{epub_path.stem}_highlights.md"
